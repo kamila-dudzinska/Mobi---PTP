@@ -2,10 +2,12 @@
 """
 Created on Wed Mar 11 23:40:59 2026
 Extended on Sun Oct 18 18:15:20 2026
+Extended on Wed Nov 25 18:42:10 2026
+Extended on Sat Nov 28 15:30:00 2026
 
 @author: Kamila Dudzińska
 
-The program processes an csv file and checks the status of each purchase 
+The program processes a CSV file and checks the status of each purchase 
 order (PO). If the PO status is marked as "Ordered" but the delivery date 
 is in the past, the program automatically sends an email notification to the 
 responsible user, requesting clarification with the buyer or requester 
@@ -31,6 +33,8 @@ In large FMCG organizations, a so-called Auto-GR threshold is often used
 (for example, EUR 500), allowing low-value invoices to be paid without manual 
 goods receipt verification. This helps streamline the invoice processing and 
 payment workflow while reducing administrative effort.
+Mobi applies this rule: PO below AUTO_GR_THRESHOLD_EUR are skipped
+(no reminder email), because they will be paid without manual GR.
 
 
 """
@@ -39,6 +43,7 @@ payment workflow while reducing administrative effort.
 import os
 from datetime import datetime, timedelta
 import pandas as pd
+import requests
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
 from reportlab.pdfgen import canvas
@@ -62,9 +67,38 @@ DRY_RUN = True          # True = max open windows - MAX_PREVIEW
 MAX_PREVIEW = 3         # max. Outlook windows to open in test mode
 GR_BUFFER_DAYS = 3      # remind only when delivery date is older than 3 days
 
+# Auto-GR threshold - PO below 500 EUR need no manual GR
+AUTO_GR_THRESHOLD_EUR = 500
+
+
+# API -currency rates - API FRANKFURTER
+def get_fx_to_eur(dataload):
+    """ Take the actual currency rates from API Frankfurter.
+        In case of API or internet problems, the fixed rates will be used."""
+
+    try: 
+        r = requests.get("https://api.frankfurter.dev/v1/latest",
+                         params={"base": "EUR", "symbols": "PLN,CHF,GBP"},
+        timeout = 10)
+        r.raise_for_status()
+        data = r.json()
+        rates = {cur: 1 / rate for cur, rate in data["rates"].items()}
+        rates["EUR"] = 1.0
+        return rates, f"Current ECB rates {data['date']}"
+    except requests.RequestException as e:
+        print(f'API not available ({e}) - fixed currency rates in use*')
+        return dataload, "fixed rates"
+
+# Fix currency rates (no API, no net*)
+FX_TO_EUR = {
+    "EUR": 1.00,
+    "PLN": 0.23,
+    "CHF": 1.07,
+    "GBP": 1.17,
+}
+
 
 # LOAD DATA II
-# CSV next to the script, or in the data/ folder (GitHub version)
 file_path = os.path.join(BASE_DIR, CSV_NAME)
 if not os.path.exists(file_path):
     file_path = os.path.join(BASE_DIR, "data", CSV_NAME)
@@ -79,24 +113,34 @@ df['Delivery Date'] = pd.to_datetime(df['Delivery Date'],
                                      format="%Y-%m-%d")
 df['Amount'] = df['Amount'].astype(int)
 
+# Currency calculations, for currency ~EUR
+fx, fx_source = get_fx_to_eur(FX_TO_EUR)
+df['Amount EUR'] = df['Amount'] * df['Currency'].map(fx)
+
 # DATA PREPARATION FOR STATISTICS III
 emails_sent = 0
 
-# daty
+# dates
 today = datetime.today()
 new_date = today - timedelta(days=GR_BUFFER_DAYS)
 
-# GR MISSING - ONE EMAIL PER BUYER V
-gr_missing = df[(df['Order Status'] == "ordered")
-                & (df['Delivery Date'] < new_date)]
-buyers = gr_missing.groupby(['Requester Mail', 'Requester Name'])
+# GR MISSING - one email per buyer!
+overdue = df[(df['Order Status'] == "ordered")
+             & (df['Delivery Date'] < new_date)]
+
+# Auto-GR: exclude PO below 500 EUR
+below_auto_gr = overdue['Amount EUR'] < AUTO_GR_THRESHOLD_EUR
+auto_gr_skipped = int(below_auto_gr.sum())     # number of PO skipped
+gr_missing = overdue[~below_auto_gr]           # PO left to remind
+buyers = gr_missing.groupby(['Requester Mail', 
+                             'Requester Name'])
 po_missing_gr = len(gr_missing)
 
 # STATISTICS IV
 total_po = len(df)
 status_counts = df['Order Status'].value_counts()    # all statuses, largest first
 
-# GR missing - value per currency (next step: FX API, convert to EUR)
+# GR missing - value per currency 
 missing_value = (gr_missing.groupby('Currency')['Amount'].sum()
                  .sort_values(ascending=False))
 
@@ -145,7 +189,7 @@ for (email, name), pos in buyers:
     <p>Kind regards,<br>Admin</p>
     """
 
-    # tworzenie maila
+    # mail creation
     if outlook and (not DRY_RUN or emails_sent < MAX_PREVIEW):
         mail = outlook.CreateItem(0)
         mail.To = email
@@ -162,6 +206,7 @@ for (email, name), pos in buyers:
         print(f"[dry run] {email}: {len(pos)} PO")
 
 print(f"Buyers to remind: {buyers.ngroups}, PO without GR: {po_missing_gr}")
+print(f"Auto-GR: {auto_gr_skipped} PO below {AUTO_GR_THRESHOLD_EUR} EUR skipped")
 
 # Fonts with Polish special signs 'ą, ę, ć, ł...'
 # - Windows: Calibri & Linux: Carlito 
@@ -173,15 +218,15 @@ FONT_CANDIDATES = [
 ]
 
 def register_fonts():
-    """Zwraca nazwy czcionek: (zwykła, pogrubiona, kursywa)."""
+    """ Returns font names (regular, bold, and italic variants). """
     for regular, bold, italic in FONT_CANDIDATES:
-        # bierzemy zestaw tylko wtedy, gdy wszystkie 3 pliki istnieją
+        # use the font set only if all 3 files exist
         if all(os.path.exists(f) for f in (regular, bold, italic)):
             pdfmetrics.registerFont(TTFont("Mobi", regular))
             pdfmetrics.registerFont(TTFont("Mobi-Bold", bold))
             pdfmetrics.registerFont(TTFont("Mobi-Italic", italic))
             return "Mobi", "Mobi-Bold", "Mobi-Italic"
-    # brak czcionki TTF -> standardowa Helvetica (bez polskich znaków)
+    # no TTF font -> standard Helvetica (no Polish characters)
     return "Helvetica", "Helvetica-Bold", "Helvetica-Oblique"
 
 FONT, FONT_BOLD, FONT_ITALIC = register_fonts()
@@ -281,8 +326,11 @@ for rank, (name, count) in enumerate(requestors_with_max_missings.items(), start
 # footer
 c.setFont(FONT_ITALIC, 9)
 c.setFillColor(GREY)
-c.drawString(50, 40, f"Rule: status 'ordered' and delivery date older than {GR_BUFFER_DAYS} days.")
-c.drawString(50, 28, "Source: SAP Ariba mock data | Mobi by Kamila Dudzińska")   # [ZMIANA 2] teraz można "ń"
+c.drawString(50, 52, f"Rule: status 'ordered' and delivery date older than {GR_BUFFER_DAYS} days.")
+# footer info: how many PO were skipped by the Auto-GR threshold
+c.drawString(50, 40, f"Auto-GR: {auto_gr_skipped} PO below {AUTO_GR_THRESHOLD_EUR} EUR skipped (no GR needed).")
+c.drawString(50, 16, f"FX rates: {fx_source}")
+c.drawString(50, 28, "Source: SAP Ariba mock data | Mobi by Kamila Dudzińska")
 c.save()
 print("PDF saved:", PDF_FILE)
 
@@ -291,6 +339,7 @@ report_body = f"""Hello SAP Admin,
 
 here is today's GR missing report.
 Mobi reminded {buyers.ngroups} buyers about {po_missing_gr} PO(s) without Goods Receipt.
+{auto_gr_skipped} PO(s) below the Auto-GR threshold ({AUTO_GR_THRESHOLD_EUR} EUR) were skipped.
 Details are in the attached PDF.
 
 Mobi wishes you a great day!
